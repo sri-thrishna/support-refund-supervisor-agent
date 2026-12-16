@@ -65,8 +65,9 @@ def test_unknown_customer(client):
 
 
 def test_domo_ai_generation(monkeypatch):
-    from app import llm
     import dataclasses
+
+    from app import llm
     calls = {}
 
     class R:
@@ -84,3 +85,11 @@ def test_domo_ai_generation(monkeypatch):
     assert res.intent == "refund" and res.order_id == "ORD-1001"
     assert calls["url"] == "https://acme.domo.com/api/ai/v1/text/generation"
     assert calls["headers"] == {"X-DOMO-Developer-Token": "tok"}
+
+
+def test_list_customers_and_cors(client):
+    assert [c["id"] for c in client.get("/customers").json()] == ["C-001", "C-002", "C-003"]
+    r = client.options("/approvals", headers={"Origin": "http://localhost:5173",
+                                              "Access-Control-Request-Method": "GET",
+                                              "Access-Control-Request-Headers": "x-manager-token"})
+    assert r.headers.get("access-control-allow-origin") == "http://localhost:5173"

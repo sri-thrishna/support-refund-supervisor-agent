@@ -1,0 +1,14 @@
+services:
+  backend:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DB_PATH: /srv/data/support.db
+      CHECKPOINT_DB_PATH: /srv/data/checkpoints.db
+    volumes: [ "support-data:/srv/data" ]
+  frontend:
+    build: ./frontend
+    ports: [ "8080:80" ]
+    depends_on: [ backend ]
+volumes:
+  support-data:

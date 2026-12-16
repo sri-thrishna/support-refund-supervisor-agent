@@ -1,0 +1,9 @@
+#!/bin/sh
+# Conventional Commits: type(scope)?: subject
+pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._-]+\))?!?: .+'
+first_line=$(head -n1 "$1")
+case "$first_line" in Merge*|Revert*|fixup!*|squash!*) exit 0 ;; esac
+if ! printf '%s' "$first_line" | grep -Eq "$pattern"; then
+  echo "✖ Commit message must follow Conventional Commits, e.g. 'feat(frontend): add approval queue'" >&2
+  exit 1
+fi

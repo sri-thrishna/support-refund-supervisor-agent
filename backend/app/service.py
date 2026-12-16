@@ -86,3 +86,7 @@ def customer_memory(customer_id: str) -> dict | None:
     return {"customer": c, "orders": tools.customer_orders(customer_id),
             "history": tools.customer_history(customer_id, 50),
             "refunds_last_90d": tools.recent_refund_count(customer_id)}
+
+
+def list_customers() -> list[dict]:
+    return db.rows("SELECT id, name, tier FROM customers ORDER BY id")

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fast gate: block secrets, then lint + typecheck.
+if git diff --cached --name-only | grep -Eq '(^|/)\.env$'; then
+  echo "✖ Refusing to commit a .env file (secrets). Use .env.example instead." >&2
+  exit 1
+fi
+exec node scripts/precheck.mjs --fast

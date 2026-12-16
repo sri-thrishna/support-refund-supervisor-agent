@@ -2,6 +2,7 @@ import hmac
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import db, llm, service
@@ -16,6 +17,10 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Customer Support Supervisor Agent", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Manager-Token"])
 
 
 class SupportRequest(BaseModel):
@@ -49,7 +54,7 @@ def get_request(thread_id: str):
     try:
         return service.get_request(thread_id)
     except KeyError:
-        raise HTTPException(404, "Request not found")
+        raise HTTPException(404, "Request not found") from None
 
 
 @app.get("/approvals", dependencies=[Depends(require_manager)])
@@ -62,9 +67,14 @@ def decide(thread_id: str, d: Decision):
     try:
         return service.decide(thread_id, d.approved, d.manager, d.note)
     except KeyError:
-        raise HTTPException(404, "Approval not found")
+        raise HTTPException(404, "Approval not found") from None
     except service.NotPending:
-        raise HTTPException(409, "Approval already decided")
+        raise HTTPException(409, "Approval already decided") from None
+
+
+@app.get("/customers")
+def customers():
+    return service.list_customers()
 
 
 @app.get("/customers/{customer_id}/memory")

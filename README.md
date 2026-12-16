@@ -81,33 +81,65 @@ START -> load_context -> classify -> route by intent
 ## Project layout
 
 ```
-app/
-  main.py      FastAPI routes and manager-token auth
-  service.py   Runs graph threads; registers and decides approvals
-  graph.py     LangGraph workflow (nodes, routing, interrupt)
-  tools.py     Deterministic business logic: policy, refunds, memory
-  llm.py       Domo AI Services client with offline heuristic fallback
-  db.py        SQLite schema, helpers, seed data
-  config.py    Environment-based settings
-tests/
-  conftest.py  Test client fixtures
-  test_flow.py End-to-end flow tests
+.
+├── backend/                 FastAPI + LangGraph service
+│   ├── app/
+│   │   ├── main.py          Routes, CORS, manager-token auth
+│   │   ├── service.py       Runs graph threads; registers and decides approvals
+│   │   ├── graph.py         LangGraph workflow (nodes, routing, interrupt)
+│   │   ├── tools.py         Deterministic business logic: policy, refunds, memory
+│   │   ├── llm.py           Domo AI Services client with offline fallback
+│   │   ├── db.py            SQLite schema, helpers, seed data
+│   │   └── config.py        Environment-based settings
+│   ├── tests/               pytest suite
+│   ├── pyproject.toml       ruff + pytest config
+│   └── requirements*.txt
+├── frontend/                React + TypeScript (Vite) web app
+│   └── src/
+│       ├── api/             Typed fetch client and endpoint wrappers
+│       ├── features/
+│       │   ├── chat/        Customer conversation + memory panel
+│       │   └── approvals/   Manager queue, decision form, token gate
+│       ├── components/      Shared UI (badges, banners, error boundary)
+│       ├── hooks/           usePolling, useSessionState
+│       └── lib/             Formatting helpers
+├── scripts/                 precheck.mjs (quality gate), setup-hooks.mjs
+├── .githooks/               pre-commit, commit-msg, pre-push
+└── docker-compose.yml
 ```
+
+## Frontend
+
+A single-page app with two views that map to the two actors in the use case:
+
+- **Customer support**: pick a customer, chat with the agent, and watch the **memory panel** (orders, refunds in the last 90 days, past interactions). Requests held for approval show an "Awaiting manager approval" state and update automatically once a manager decides.
+- **Manager approvals**: sign in with the manager token (kept in `sessionStorage` for the tab only), review the queue with amount, risk flags, the customer's reason and history, then approve or reject. Rejections require a note. The nav badge shows the pending count, and the queue refreshes automatically.
+
+Stack: React 19, TypeScript (strict), Vite, Vitest + Testing Library, oxlint. There are no UI framework dependencies. Errors, loading, empty states and keyboard/ARIA behavior are handled in each view.
 
 ## Setup
 
-Requires a recent Python 3 (developed on 3.14).
+Requirements: Python 3 (developed on 3.14) and Node.js 22+.
 
 ```powershell
+# Backend
 python -m venv .venv
 .venv\Scripts\Activate.ps1          # macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-copy .env.example .env              # macOS/Linux: cp .env.example .env
+pip install -r backend/requirements-dev.txt
+copy backend\.env.example backend\.env   # macOS/Linux: cp backend/.env.example backend/.env
+
+# Frontend
+cd frontend; npm ci; cd ..
+
+# Git hooks (one time per clone)
+node scripts/setup-hooks.mjs
 ```
+
+> **Windows note:** `npm run ...` goes through `cmd.exe`, which breaks if the checkout path contains `&` (for example `Memory & HITL`). Rename the folder, or use `node scripts/precheck.mjs`, which avoids the shell.
 
 ### Configuration
 
-All settings are environment variables, loaded from `.env`.
+Backend settings are environment variables, loaded from `backend/.env`. The frontend reads `VITE_API_BASE_URL` (default `/api`, proxied to the backend in dev).
 
 | Variable | Default | Description |
 |---|---|---|
@@ -119,16 +151,21 @@ All settings are environment variables, loaded from `.env`.
 | `REFUND_WINDOW_DAYS` | `30` | Days after delivery that refunds are allowed |
 | `DB_PATH` | `data/support.db` | Business data and memory |
 | `CHECKPOINT_DB_PATH` | `data/checkpoints.db` | LangGraph checkpoints |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Browser origins allowed to call the API |
 
 If `DOMO_INSTANCE` and `DOMO_DEVELOPER_TOKEN` are both set, classification and reply drafting use `POST https://<instance>.domo.com/api/ai/v1/text/generation`. Any LLM error falls back to the offline heuristics and templates. Never commit your real `.env`.
 
 ## Run
 
 ```powershell
-uvicorn app.main:app --reload
+# Terminal 1: API (http://127.0.0.1:8000, docs at /docs)
+cd backend; uvicorn app.main:app --reload
+
+# Terminal 2: web app (http://localhost:5173)
+cd frontend; npm run dev
 ```
 
-Interactive docs: http://127.0.0.1:8000/docs. The database is created and seeded on first start.
+The database is created and seeded on first start. Or run both with Docker (`docker compose up --build`, app at http://localhost:8080; copy `backend/.env.example` to `backend/.env` first).
 
 ### Seed data
 
@@ -147,6 +184,7 @@ Interactive docs: http://127.0.0.1:8000/docs. The database is created and seeded
 | `GET` | `/support/requests/{thread_id}` | none | Check a request's status |
 | `GET` | `/approvals?status=pending` | manager | List approvals |
 | `POST` | `/approvals/{thread_id}/decision` | manager | Approve or reject |
+| `GET` | `/customers` | none | List customers (id, name, tier) |
 | `GET` | `/customers/{customer_id}/memory` | none | Customer profile, orders, history |
 
 Manager endpoints need an `X-Manager-Token` header.
@@ -171,13 +209,25 @@ curl -X POST localhost:8000/approvals/<thread_id>/decision \
 
 Possible `outcome` values: `answered`, `logged`, `needs_info`, `denied`, `refund_issued`, `replacement_issued`, `rejected_by_manager`, `rejected`.
 
-## Tests
+## Quality gates
+
+`node scripts/precheck.mjs` runs everything the pipeline runs: ruff, pytest, oxlint, `tsc`, Vitest and a production build. Use `--fast` for lint and types only.
+
+| When | What runs |
+|---|---|
+| `git commit` (pre-commit) | Blocks committing `.env`; ruff, oxlint, `tsc` |
+| `git commit` (commit-msg) | Enforces [Conventional Commits](https://www.conventionalcommits.org) (`feat(frontend): ...`) |
+| `git push` (pre-push) | Full gate: backend lint + tests, frontend lint + types + tests + build |
+| Pull request / push to `main` | Same checks in GitHub Actions (`.github/workflows/ci.yml`) |
+
+Run suites individually:
 
 ```powershell
-pytest
+cd backend;  pytest                 # also: ruff check .
+cd frontend; npm test               # also: npm run lint, npm run typecheck, npm run build
 ```
 
-The tests cover order status, cross-customer access, auto-approval, policy denial, the approve and reject paths, double-decision protection, token auth, memory follow-ups, and the Domo AI request format.
+The backend tests cover order status, cross-customer access, auto-approval, policy denial, the approve and reject paths, double-decision protection, token auth, memory follow-ups, CORS and the Domo AI request format. The frontend tests cover the chat flow, the held-for-approval state, the manager sign-in gate, and approve/reject/401 handling.
 
 ## Notes and limitations
 

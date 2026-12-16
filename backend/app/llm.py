@@ -3,9 +3,8 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
-
 import httpx
+from pydantic import BaseModel, Field
 
 from .config import settings
 
