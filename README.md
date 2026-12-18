@@ -78,6 +78,19 @@ START -> load_context -> classify -> route by intent
 - Customers can only look up their own orders.
 - The manager token is compared in constant time.
 
+## Error handling and step limits
+
+The agent stops or recovers on failure instead of hanging, looping, or crashing (`backend/app/resilience.py`).
+
+| Mechanism | Behavior |
+|---|---|
+| **Step limit** | `MAX_STEPS` (default 25) is passed to LangGraph as `recursion_limit`. Exceeding it ends the thread with outcome `step_limit` and a safe reply. |
+| **Retries** | Every node except `remember` retries transient errors (`NODE_RETRIES`, default 2, with backoff). Retrying is safe because nodes are idempotent. |
+| **Graceful failure** | A persistent or unexpected error sets `state.error`, skips to `remember`, and replies "passed to our team". The failure is stored in customer memory. |
+| **Self-correction** | If the classifier returns an order id that does not exist, it is re-asked with a corrective hint (`MAX_CLASSIFY_ATTEMPTS`, default 3). |
+| **Loop detection** | The same `intent|order_id` answer twice stops the correction loop early. |
+| **Failure injection** | `FAULT_INJECT="execute=1,classify=always"` makes a node fail N times (or forever). Used in `tests/test_resilience.py`. |
+
 ## Project layout
 
 ```

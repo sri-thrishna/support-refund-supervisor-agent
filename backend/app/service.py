@@ -1,10 +1,16 @@
 """Glue between FastAPI and the graph: runs threads, registers/decides approvals."""
+import logging
 import uuid
 
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
-from . import db
+from . import db, tools
+from .config import settings
 from .graph import build_graph, make_checkpointer
+from .resilience import SAFE_ERROR_REPLY, STEP_LIMIT_REPLY
+
+log = logging.getLogger("agent.service")
 
 _graph = None
 
@@ -17,7 +23,31 @@ def graph():
 
 
 def _cfg(thread_id: str) -> dict:
-    return {"configurable": {"thread_id": thread_id}}
+    # recursion_limit is the hard cap on graph steps; exceeding it raises GraphRecursionError.
+    return {"configurable": {"thread_id": thread_id}, "recursion_limit": settings.max_steps}
+
+
+def _run(thread_id: str, graph_input) -> dict:
+    """Invoke the graph; on a step-limit overrun or unexpected crash, close the thread with a safe reply."""
+    try:
+        return graph().invoke(graph_input, _cfg(thread_id))
+    except GraphRecursionError:
+        log.error("thread=%s exceeded %d steps", thread_id, settings.max_steps)
+        return _fail(thread_id, "step_limit", f"exceeded {settings.max_steps} steps", STEP_LIMIT_REPLY)
+    except Exception as e:  # noqa: BLE001
+        log.exception("thread=%s crashed", thread_id)
+        return _fail(thread_id, "error", f"{type(e).__name__}: {e}", SAFE_ERROR_REPLY)
+
+
+def _fail(thread_id: str, outcome: str, error: str, reply: str) -> dict:
+    """Finish a broken thread: write a terminal state (as if `remember` ran) and record it in memory."""
+    v = graph().get_state(_cfg(thread_id)).values
+    patch = {"outcome": outcome, "error": error, "response": reply}
+    graph().update_state(_cfg(thread_id), patch, as_node="remember")
+    if v.get("customer"):
+        tools.remember(v["customer_id"], thread_id, v.get("intent") or "unknown", v.get("order_id"),
+                       f"{outcome}: {error}"[:200], outcome)
+    return {**v, **patch}
 
 
 def _view(thread_id: str, result: dict | None = None) -> dict:
@@ -31,6 +61,7 @@ def _view(thread_id: str, result: dict | None = None) -> dict:
         "status": "awaiting_approval" if pending else "completed",
         "intent": v.get("intent"), "order_id": v.get("order_id"), "outcome": v.get("outcome"),
         "response": None if pending else v.get("response"),
+        "error": v.get("error"),
     }
     if pending:
         out["message"] = "Your request needs manager approval. We'll follow up once it's reviewed."
@@ -40,7 +71,7 @@ def _view(thread_id: str, result: dict | None = None) -> dict:
 
 def submit(customer_id: str, message: str) -> dict:
     thread_id = f"req-{uuid.uuid4().hex[:12]}"
-    result = graph().invoke({"thread_id": thread_id, "customer_id": customer_id, "message": message}, _cfg(thread_id))
+    result = _run(thread_id, {"thread_id": thread_id, "customer_id": customer_id, "message": message})
     for intr in result.get("__interrupt__", []):
         p = intr.value
         db.execute(
@@ -74,7 +105,7 @@ def decide(thread_id: str, approved: bool, manager: str, note: str = "") -> dict
                         ("approved" if approved else "rejected", manager, note, db.iso(db.now()), thread_id))
         if cur.rowcount == 0:
             raise NotPending(thread_id)
-    graph().invoke(Command(resume={"approved": approved, "manager": manager, "note": note}), _cfg(thread_id))
+    _run(thread_id, Command(resume={"approved": approved, "manager": manager, "note": note}))
     return _view(thread_id)
 
 

@@ -9,6 +9,7 @@ from langgraph.types import interrupt
 
 from . import llm, tools
 from .config import settings
+from .resilience import or_error, safe_node
 
 
 class SupportState(TypedDict, total=False):
@@ -25,6 +26,10 @@ class SupportState(TypedDict, total=False):
     approval: dict
     outcome: str
     response: str
+    error: str | None  # set by safe_node when a node fails for good; routes the run to `remember`
+    attempts: int  # classify attempts so far (self-correction loop)
+    seen: list[str]  # "intent|order_id" signatures already tried (loop detection)
+    correction: str  # hint fed back to the classifier on a retry
 
 
 def load_context(state: SupportState) -> dict:
@@ -36,13 +41,34 @@ def load_context(state: SupportState) -> dict:
 
 
 def classify(state: SupportState) -> dict:
-    res = llm.classify(state["message"], state.get("history", []))
+    res = llm.classify(state["message"], state.get("history", []), state.get("correction", ""))
     order_id = res.order_id
     if not order_id:  # fall back to the customer's most recent order mentioned in memory
         order_id = next((h["order_id"] for h in state.get("history", []) if h["order_id"]), None) \
             if res.intent in ("followup", "refund", "replacement") else None
     return {"intent": res.intent, "order_id": order_id, "reason": res.reason or state["message"][:200],
-            "order": tools.get_order(order_id)}
+            "order": tools.get_order(order_id), "attempts": state.get("attempts", 0) + 1,
+            "seen": [*state.get("seen", []), f"{res.intent}|{order_id}"]}
+
+
+def validate_classification(state: SupportState) -> dict:
+    """Self-correction: an order id that doesn't exist is likely a misread, so ask the classifier again.
+
+    The loop is bounded twice: by MAX_CLASSIFY_ATTEMPTS, and by loop detection (the same answer
+    twice means retrying again cannot help).
+    """
+    if not state.get("order_id") or state.get("order"):
+        return {"correction": ""}
+    sig = state["seen"][-1]
+    if state["attempts"] >= settings.max_classify_attempts or sig in state["seen"][:-1]:
+        return {"correction": ""}  # give up retrying; downstream asks the customer for the order number
+    owned = ", ".join(o["id"] for o in tools.customer_orders(state["customer_id"])) or "none"
+    return {"correction": f"Order '{state['order_id']}' does not exist. This customer's orders: {owned}. "
+                          "Use one of them only if the message clearly refers to it, otherwise use null."}
+
+
+def route_validation(state: SupportState) -> str:
+    return "classify" if state.get("correction") else route_intent(state)
 
 
 def route_intent(state: SupportState) -> str:
@@ -143,23 +169,28 @@ def execute(state: SupportState) -> dict:
 
 def remember(state: SupportState) -> dict:
     if state.get("customer"):
-        tools.remember(state["customer_id"], state["thread_id"], state["intent"], state.get("order_id"),
+        tools.remember(state["customer_id"], state["thread_id"], state.get("intent", "unknown"), state.get("order_id"),
                        state.get("reason", ""), state.get("outcome", ""))
     return {}
 
 
+def route_context(state: SupportState) -> str:
+    return "remember" if state.get("intent") == "unknown_customer" else "classify"
+
+
 def build_graph(checkpointer=None):
     g = StateGraph(SupportState)
-    for fn in (load_context, classify, order_status, complaint, followup, other, evaluate,
-               deny, human_approval, rejected, execute, remember):
-        g.add_node(fn.__name__, fn)
+    for fn in (load_context, classify, validate_classification, order_status, complaint, followup, other,
+               evaluate, deny, human_approval, rejected, execute):
+        g.add_node(fn.__name__, safe_node(fn))
+    g.add_node("remember", remember)  # not wrapped: it must still run after a failure
     g.add_edge(START, "load_context")
-    g.add_conditional_edges("load_context", lambda s: "remember" if s.get("intent") == "unknown_customer" else "classify",
-                            ["classify", "remember"])
-    g.add_conditional_edges("classify", route_intent,
-                            ["order_status", "complaint", "followup", "evaluate", "other"])
-    g.add_conditional_edges("evaluate", route_eligibility, ["deny", "human_approval", "execute", "remember"])
-    g.add_conditional_edges("human_approval", route_approval, ["execute", "rejected"])
+    g.add_conditional_edges("load_context", or_error(route_context), ["classify", "remember"])
+    g.add_edge("classify", "validate_classification")
+    g.add_conditional_edges("validate_classification", or_error(route_validation),
+                            ["classify", "order_status", "complaint", "followup", "evaluate", "other", "remember"])
+    g.add_conditional_edges("evaluate", or_error(route_eligibility), ["deny", "human_approval", "execute", "remember"])
+    g.add_conditional_edges("human_approval", or_error(route_approval), ["execute", "rejected", "remember"])
     for n in ("order_status", "complaint", "followup", "other", "deny", "rejected", "execute"):
         g.add_edge(n, "remember")
     g.add_edge("remember", END)

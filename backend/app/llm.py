@@ -55,7 +55,7 @@ def _generate(prompt: str) -> str:
     return text.strip()
 
 
-def classify(message: str, history: list[dict]) -> IntentResult:
+def classify(message: str, history: list[dict], hint: str = "") -> IntentResult:
     if not enabled():
         return _heuristic(message)
     try:
@@ -67,7 +67,8 @@ def classify(message: str, history: list[dict]) -> IntentResult:
             "previous complaint. Extract the order id (like ORD-1001) if present, else use the order from history "
             "when the message clearly refers to it.\n"
             'Reply with ONLY a JSON object: {"intent": "...", "order_id": "..." or null, "reason": "short summary"}\n\n'
-            f"Customer history:\n{hist}\n\nMessage: {message}")
+            f"Customer history:\n{hist}\n\nMessage: {message}"
+            + (f"\n\nCORRECTION: your previous answer was rejected. {hint}" if hint else ""))
         m = re.search(r"\{.*\}", out, re.S)
         return IntentResult(**json.loads(m.group(0)))
     except Exception:
