@@ -1,12 +1,12 @@
 """Deterministic business tools. The LLM never moves money directly."""
 from datetime import datetime, timedelta
 
-from . import db
+from . import adapters, db
 from .config import settings
 
 
 def get_order(order_id: str | None) -> dict | None:
-    return db.one("SELECT * FROM orders WHERE id=?", order_id) if order_id else None
+    return adapters.orders().get(order_id) if order_id else None
 
 
 def get_customer(customer_id: str) -> dict | None:
@@ -14,7 +14,7 @@ def get_customer(customer_id: str) -> dict | None:
 
 
 def customer_orders(customer_id: str) -> list[dict]:
-    return db.rows("SELECT * FROM orders WHERE customer_id=? ORDER BY ordered_at DESC", customer_id)
+    return adapters.orders().for_customer(customer_id)
 
 
 def customer_history(customer_id: str, limit: int = 10) -> list[dict]:
@@ -22,6 +22,11 @@ def customer_history(customer_id: str, limit: int = 10) -> list[dict]:
     return db.rows(
         "SELECT intent,order_id,summary,outcome,created_at FROM interactions "
         "WHERE customer_id=? ORDER BY id DESC LIMIT ?", customer_id, limit)
+
+
+def ticket_history(customer_id: str, limit: int = 10) -> list[dict]:
+    """Case history from the configured history backend (SQLite memory, or GitHub Issues)."""
+    return adapters.history().recent(customer_id, limit)
 
 
 def recent_refund_count(customer_id: str, days: int = 90) -> int:
@@ -62,8 +67,12 @@ def issue_refund(order: dict, approved_by: str) -> dict:
     existing = db.one("SELECT * FROM refunds WHERE order_id=?", order["id"])
     if existing:  # idempotent: never refund twice
         return existing
-    db.execute("INSERT INTO refunds (order_id,customer_id,amount,approved_by,created_at) VALUES (?,?,?,?,?)",
-               order["id"], order["customer_id"], order["amount"], approved_by, db.iso(db.now()))
+    # The provider call carries a stable idempotency key: if we crash after paying but before the
+    # INSERT, the retry gets the same provider refund back instead of a second payout.
+    p = adapters.payments().refund(order, idempotency_key=f"refund:{order['id']}")
+    db.execute("INSERT OR IGNORE INTO refunds (order_id,customer_id,amount,approved_by,created_at,provider,provider_ref,provider_status) "
+               "VALUES (?,?,?,?,?,?,?,?)", order["id"], order["customer_id"], order["amount"], approved_by, db.iso(db.now()),
+               p["provider"], p["provider_ref"], p["provider_status"])
     return db.one("SELECT * FROM refunds WHERE order_id=?", order["id"])
 
 

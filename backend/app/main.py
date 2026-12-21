@@ -1,12 +1,17 @@
 import hmac
+import json
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import db, llm, service
+from . import adapters, db, llm, service
+from .adapters.stripe import verify_webhook
 from .config import settings
+
+log = logging.getLogger("api")
 
 
 @asynccontextmanager
@@ -41,7 +46,24 @@ def require_manager(x_manager_token: str = Header(default="")):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "llm": "domo-ai" if llm.enabled() else "offline-heuristics", "model": settings.domo_ai_model or "domo-default"}
+    return {"status": "ok", "llm": "domo-ai" if llm.enabled() else "offline-heuristics",
+            "model": settings.domo_ai_model or "domo-default", "backends": adapters.describe()}
+
+
+@app.post("/webhooks/stripe", include_in_schema=False)
+async def stripe_webhook(request: Request, stripe_signature: str = Header(default="")):
+    """Stripe tells us the final state of a refund (e.g. pending -> succeeded/failed)."""
+    if not settings.stripe_webhook_secret:
+        raise HTTPException(404)
+    payload = await request.body()
+    if not verify_webhook(payload, stripe_signature, settings.stripe_webhook_secret):
+        raise HTTPException(400, "Invalid signature")
+    event = json.loads(payload)
+    if event.get("type", "").startswith("refund."):
+        obj = event["data"]["object"]
+        db.execute("UPDATE refunds SET provider_status=? WHERE provider_ref=?", obj.get("status"), obj.get("id"))
+        log.info("stripe %s %s -> %s", event["type"], obj.get("id"), obj.get("status"))
+    return {"received": True}
 
 
 @app.post("/support/requests")

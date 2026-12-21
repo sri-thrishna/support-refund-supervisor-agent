@@ -16,6 +16,7 @@ class SupportState(TypedDict, total=False):
     thread_id: str
     customer_id: str
     message: str
+    channel: str  # "chat" (default) or "mcp": an external agent asked for a structured action
     customer: dict
     history: list[dict]
     intent: str
@@ -37,7 +38,10 @@ def load_context(state: SupportState) -> dict:
     if not customer:
         return {"customer": {}, "history": [], "intent": "unknown_customer",
                 "outcome": "rejected", "response": "We couldn't find that customer account."}
-    return {"customer": customer, "history": tools.customer_history(state["customer_id"])}
+    out = {"customer": customer, "history": tools.customer_history(state["customer_id"])}
+    if state.get("channel") == "mcp":  # intent and order id arrive structured; no LLM classification
+        out["order"] = tools.get_order(state.get("order_id"))
+    return out
 
 
 def classify(state: SupportState) -> dict:
@@ -115,7 +119,12 @@ def evaluate(state: SupportState) -> dict:
     if not order:
         return {"outcome": "needs_info", "eligibility": {"eligible": False, "problems": ["no order"], "flags": [], "needs_approval": False},
                 "response": f"Which order is this {action} for? Please share the order number."}
-    return {"eligibility": tools.check_eligibility(order, state["customer_id"], action)}
+    e = tools.check_eligibility(order, state["customer_id"], action)
+    if state.get("channel") == "mcp" and e["eligible"]:
+        # Tool-access boundary: an external agent may only *request* money movement. Every MCP
+        # request goes to a human, whatever the amount, so the auto-approval limit never applies.
+        e = {**e, "flags": [*e["flags"], "agent_request"], "needs_approval": True}
+    return {"eligibility": e}
 
 
 def route_eligibility(state: SupportState) -> str:
@@ -175,7 +184,9 @@ def remember(state: SupportState) -> dict:
 
 
 def route_context(state: SupportState) -> str:
-    return "remember" if state.get("intent") == "unknown_customer" else "classify"
+    if state.get("intent") == "unknown_customer":
+        return "remember"
+    return "evaluate" if state.get("channel") == "mcp" else "classify"
 
 
 def build_graph(checkpointer=None):
@@ -185,7 +196,7 @@ def build_graph(checkpointer=None):
         g.add_node(fn.__name__, safe_node(fn))
     g.add_node("remember", remember)  # not wrapped: it must still run after a failure
     g.add_edge(START, "load_context")
-    g.add_conditional_edges("load_context", or_error(route_context), ["classify", "remember"])
+    g.add_conditional_edges("load_context", or_error(route_context), ["classify", "evaluate", "remember"])
     g.add_edge("classify", "validate_classification")
     g.add_conditional_edges("validate_classification", or_error(route_validation),
                             ["classify", "order_status", "complaint", "followup", "evaluate", "other", "remember"])

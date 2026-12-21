@@ -91,6 +91,96 @@ The agent stops or recovers on failure instead of hanging, looping, or crashing 
 | **Loop detection** | The same `intent|order_id` answer twice stops the correction loop early. |
 | **Failure injection** | `FAULT_INJECT="execute=1,classify=always"` makes a node fail N times (or forever). Used in `tests/test_resilience.py`. |
 
+## MCP server (Model Context Protocol)
+
+The support tools are also available to **any MCP-capable agent**, such as Claude Code, Claude Desktop or your own agent, through an MCP server in `backend/app/mcp_server/`.
+
+```
+ HOST (Claude Code / Desktop / your agent)
+   └─ MCP CLIENT ──stdio or Streamable HTTP──▶ MCP SERVER (app.mcp_server)
+                                                ├─ auth: bearer token → principal + scopes   (HTTP)
+                                                ├─ validate input (Pydantic schemas, regex ids, bounds)
+                                                ├─ audit every call → mcp_calls table
+                                                └─ app.tools / app.service  (same policy code the chat agent uses)
+                                                      └─ adapters: SQLite | Supabase | GitHub Issues | Stripe
+```
+
+### Tools
+
+| Tool | Kind | Scope | What it does |
+|---|---|---|---|
+| `get_order_status(customer_id, order_id)` | read | `orders:read` | Status, tracking, refund and refund-request state. Only the customer's own orders. |
+| `get_customer_history(customer_id, limit≤20)` | read | `history:read` | Tier, refunds in the last 90 days and recent cases. Email is never returned. |
+| `request_refund(customer_id, order_id, reason)` | **approved write** | `refunds:request` | Runs the refund policy. If the request is eligible, it waits for a **manager decision**. It never moves money itself. |
+
+### Tool access boundaries
+
+- **Reasoning is separate from authority.** The write tool can only *request*. MCP requests run through the graph on a dedicated `channel="mcp"` path, which skips the LLM classifier and forces `needs_approval` with the flag `agent_request`, even below `AUTO_REFUND_LIMIT`. The refund is paid only when a manager approves in the Approvals UI or API, via the same idempotent `issue_refund`.
+- **Least privilege.** Read tools carry the annotation `read_only_hint=True`. The write tool is hidden unless `MCP_ALLOW_WRITE=true`. `MCP_ENABLED_TOOLS` is an allowlist. Each tool checks the caller's scope.
+- **Data boundaries.** Asking for another customer's order returns the same "not found" message as a missing order, so callers can't enumerate orders. Contact details are not exposed.
+- **Abuse limits.** Write calls are rate-limited per caller (`MCP_WRITE_RATE_PER_MIN`). A repeat request for an order that is already pending returns the existing request (`duplicate: true`).
+- **Auditing.** Every call is written to `mcp_calls`: the principal, transport, tool, a SHA-256 of the arguments (raw arguments are not stored), the outcome and the latency.
+- **Safe errors.** Expected failures come back as MCP tool errors (`isError`) with a clear message. Vendor and internal errors are replaced with a generic message, and details stay in the server log on stderr.
+
+### Transports and auth
+
+| Transport | Start | Who can call |
+|---|---|---|
+| stdio | `python -m app.mcp_server` (the client launches it) | A local process you started. Its scopes come from `MCP_STDIO_SCOPES`, read-only by default. |
+| Streamable HTTP | `python -m app.mcp_server --transport http --port 8001` (or the `mcp` service in `docker compose`) | Bearer tokens from `MCP_TOKENS` (`name:token:scope+scope;…`), compared in constant time. The server refuses to start without tokens. Host/Origin allowlists protect against DNS rebinding. Stateless mode lets it scale horizontally. `GET /healthz` is the probe. |
+
+To move to OAuth, replace `StaticTokenVerifier` with a JWT verifier. It implements the same `TokenVerifier` protocol, so no tool code changes.
+
+### Connect a client
+
+**Claude Code**: the repo's `.mcp.json` registers the server over stdio. It is Windows-style: on macOS/Linux, use `backend/.venv/bin/python`. Open Claude Code in the repo root, approve the server, then run `/mcp`.
+
+**Claude Desktop**: add this to `claude_desktop_config.json`:
+
+```json
+{ "mcpServers": { "support-agent": {
+    "command": "C:/path/to/Memory-and-HITL/backend/.venv/Scripts/python.exe",
+    "args": ["-m", "app.mcp_server"],
+    "env": { "PYTHONPATH": "C:/path/to/Memory-and-HITL/backend",
+             "DB_PATH": "C:/path/to/Memory-and-HITL/backend/data/support.db",
+             "CHECKPOINT_DB_PATH": "C:/path/to/Memory-and-HITL/backend/data/checkpoints.db",
+             "MCP_ALLOW_WRITE": "true", "MCP_STDIO_SCOPES": "orders:read history:read refunds:request" } } } }
+```
+
+**Python client / Inspector**:
+
+```bash
+cd backend
+python mcp_client_demo.py                                                    # stdio: lists tools and calls each one
+python mcp_client_demo.py --url http://127.0.0.1:8001/mcp --token <token>   # HTTP
+npx @modelcontextprotocol/inspector                                          # interactive UI on :6274
+```
+
+A refund requested over MCP shows up on the web app's **Approvals** page with the badge *Requested by an AI agent (MCP)*. Approve it there, and `get_order_status` then reports the refund.
+
+### External data sources (free tiers)
+
+Each tool's data comes through a port (`app/adapters/`). SQLite is the default, so everything runs offline. Real services are switched on with environment variables:
+
+| Port | Free service | Turn on | Setup |
+|---|---|---|---|
+| Orders | Supabase Postgres (free tier) | `ORDERS_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_KEY` (anon) | Run `backend/integrations/supabase_schema.sql` in the SQL editor. Row-level security makes the key read-only. |
+| Case history | GitHub Issues (private repo) | `HISTORY_BACKEND=github`, `GITHUB_TOKEN` (Issues: read), `GITHUB_REPO` | Labels `customer:<id>`, `intent:<x>`, `order:<id>`. Optional: `python -m integrations.github_seed`. |
+| Payments | Stripe **test mode** | `PAYMENTS_BACKEND=stripe`, `STRIPE_SECRET_KEY=sk_test_…`, `STRIPE_WEBHOOK_SECRET` | `python -m integrations.stripe_seed` creates a test payment per order. `stripe listen --forward-to localhost:8000/webhooks/stripe` forwards webhooks. |
+
+How external calls are hardened (`app/adapters/http.py`):
+- a 5 s timeout,
+- retries only on 408/425/429/5xx and network errors, honouring `Retry-After`,
+- a per-service circuit breaker,
+- vendor errors mapped to clean messages that contain no payloads or secrets.
+
+**Read** ports fall back to SQLite when a vendor is down, and the tool output's `source` says which backend answered. **Payments never fall back.** Refunds send `Idempotency-Key: refund:<order_id>`, so a retry can't pay out twice. The server refuses live keys (`sk_live_`) unless `ALLOW_LIVE_PAYMENTS=true`. The Stripe webhook verifies the HMAC signature and its timestamp before it updates a refund's status.
+
+Tests (`tests/test_mcp.py`, `tests/test_adapters.py`) need no accounts and no network:
+- the in-process MCP client,
+- a real HTTP server on a random port, used for the auth and scope tests,
+- mocked vendor responses.
+
 ## Project layout
 
 ```
@@ -102,8 +192,12 @@ The agent stops or recovers on failure instead of hanging, looping, or crashing 
 │   │   ├── graph.py         LangGraph workflow (nodes, routing, interrupt)
 │   │   ├── tools.py         Deterministic business logic: policy, refunds, memory
 │   │   ├── llm.py           Domo AI Services client with offline fallback
-│   │   ├── db.py            SQLite schema, helpers, seed data
-│   │   └── config.py        Environment-based settings
+│   │   ├── db.py            SQLite schema, helpers, seed data, MCP audit table
+│   │   ├── config.py        Environment-based settings
+│   │   ├── adapters/        Ports + adapters: SQLite (default), Supabase, GitHub Issues, Stripe
+│   │   └── mcp_server/      MCP server: tools, auth/scopes/audit, stdio + HTTP entry point
+│   ├── integrations/        Free-tier setup: Supabase schema, Stripe/GitHub seed scripts
+│   ├── mcp_client_demo.py   Example MCP client that calls every tool
 │   ├── tests/               pytest suite
 │   ├── pyproject.toml       ruff + pytest config
 │   └── requirements*.txt
@@ -118,6 +212,7 @@ The agent stops or recovers on failure instead of hanging, looping, or crashing 
 │       └── lib/             Formatting helpers
 ├── scripts/                 precheck.mjs (quality gate), setup-hooks.mjs
 ├── .githooks/               pre-commit, commit-msg, pre-push
+├── .mcp.json                Registers the MCP server with Claude Code
 └── docker-compose.yml
 ```
 

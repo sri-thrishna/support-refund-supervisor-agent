@@ -26,7 +26,18 @@ CREATE TABLE IF NOT EXISTS approvals (
     thread_id TEXT PRIMARY KEY, customer_id TEXT, action TEXT, order_id TEXT,
     amount REAL, reason TEXT, flags TEXT, status TEXT, decided_by TEXT,
     note TEXT, created_at TEXT, decided_at TEXT);
+CREATE TABLE IF NOT EXISTS mcp_calls (      -- audit log of every MCP tool call
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, principal TEXT, transport TEXT, tool TEXT,
+    args_sha256 TEXT, outcome TEXT, error TEXT, latency_ms INTEGER);
+CREATE INDEX IF NOT EXISTS idx_mcp_calls_principal ON mcp_calls (principal, tool, ts);
 """
+
+# Columns added after the first release; applied in place so existing databases keep working.
+MIGRATIONS = [
+    ("refunds", "provider", "TEXT DEFAULT 'sqlite'"),      # which payment backend issued it
+    ("refunds", "provider_ref", "TEXT"),                     # e.g. Stripe refund id re_...
+    ("refunds", "provider_status", "TEXT DEFAULT 'succeeded'"),  # updated by the Stripe webhook
+]
 
 
 def now() -> datetime:
@@ -66,7 +77,12 @@ def execute(sql: str, *args) -> None:
 
 def init_db(seed: bool = True) -> None:
     with conn() as c:
+        # WAL lets the API process and the MCP server process share the file safely.
+        c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        for table, col, decl in MIGRATIONS:
+            if col not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         empty = c.execute("SELECT COUNT(*) FROM customers").fetchone()[0] == 0
     if seed and empty:
         _seed()

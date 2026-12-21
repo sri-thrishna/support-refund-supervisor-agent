@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "support-agent": {
+      "type": "stdio",
+      "command": "backend/.venv/Scripts/python.exe",
+      "args": ["-m", "app.mcp_server"],
+      "env": {
+        "PYTHONPATH": "backend",
+        "DB_PATH": "backend/data/support.db",
+        "CHECKPOINT_DB_PATH": "backend/data/checkpoints.db",
+        "MCP_ALLOW_WRITE": "true",
+        "MCP_STDIO_SCOPES": "orders:read history:read refunds:request"
+      }
+    }
+  }
+}

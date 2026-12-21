@@ -1,5 +1,6 @@
 """Glue between FastAPI and the graph: runs threads, registers/decides approvals."""
 import logging
+import threading
 import uuid
 
 from langgraph.errors import GraphRecursionError
@@ -72,13 +73,39 @@ def _view(thread_id: str, result: dict | None = None) -> dict:
 def submit(customer_id: str, message: str) -> dict:
     thread_id = f"req-{uuid.uuid4().hex[:12]}"
     result = _run(thread_id, {"thread_id": thread_id, "customer_id": customer_id, "message": message})
+    _register_approvals(thread_id, result)
+    return _view(thread_id)
+
+
+_request_lock = threading.Lock()
+
+
+def request_action(customer_id: str, action: str, order_id: str, reason: str, requested_by: str) -> dict:
+    """Structured entry point for external agents (MCP). Never executes: eligible requests wait for a manager.
+
+    Idempotent per (order, action): while a request is pending, asking again returns the same one.
+    """
+    with _request_lock:
+        dup = db.one("SELECT thread_id FROM approvals WHERE order_id=? AND action=? AND customer_id=? AND status='pending'",
+                     order_id, action, customer_id)
+        if dup:
+            return {**_view(dup["thread_id"]), "duplicate": True}
+        thread_id = f"mcp-{uuid.uuid4().hex[:12]}"
+        result = _run(thread_id, {
+            "thread_id": thread_id, "customer_id": customer_id, "channel": "mcp", "intent": action,
+            "order_id": order_id, "reason": f"[via MCP by {requested_by}] {reason}"[:300],
+            "message": f"{action} request for {order_id} via MCP"})
+        _register_approvals(thread_id, result)
+        return {**_view(thread_id), "duplicate": False}
+
+
+def _register_approvals(thread_id: str, result: dict) -> None:
     for intr in result.get("__interrupt__", []):
         p = intr.value
         db.execute(
             "INSERT OR REPLACE INTO approvals (thread_id,customer_id,action,order_id,amount,reason,flags,status,created_at) "
             "VALUES (?,?,?,?,?,?,?,'pending',?)", thread_id, p["customer_id"], p["action"], p["order_id"],
             p["amount"], p["reason"], db.jdump(p["flags"]), db.iso(db.now()))
-    return _view(thread_id)
 
 
 def get_request(thread_id: str) -> dict:

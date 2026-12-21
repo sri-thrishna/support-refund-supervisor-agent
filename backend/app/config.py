@@ -24,5 +24,36 @@ class Settings:
     cors_origins: tuple[str, ...] = tuple(
         o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if o.strip())
 
+    # --- Data source backends (ports & adapters). "sqlite" is the offline default. ---
+    orders_backend: str = os.getenv("ORDERS_BACKEND", "sqlite")  # sqlite | supabase
+    history_backend: str = os.getenv("HISTORY_BACKEND", "sqlite")  # sqlite | github
+    payments_backend: str = os.getenv("PAYMENTS_BACKEND", "sqlite")  # sqlite | stripe
+    http_timeout_s: float = float(os.getenv("HTTP_TIMEOUT_S", "5"))
+    http_retries: int = int(os.getenv("HTTP_RETRIES", "2"))
+    breaker_threshold: int = int(os.getenv("BREAKER_THRESHOLD", "3"))  # consecutive failures before opening
+    breaker_cooldown_s: float = float(os.getenv("BREAKER_COOLDOWN_S", "30"))
+    supabase_url: str = os.getenv("SUPABASE_URL", "")  # https://<project>.supabase.co
+    supabase_key: str = os.getenv("SUPABASE_KEY", "")  # anon key + a read-only RLS policy on `orders`
+    github_token: str = os.getenv("GITHUB_TOKEN", "")  # fine-grained, Issues: read on one repo
+    github_repo: str = os.getenv("GITHUB_REPO", "")  # owner/name
+    stripe_secret_key: str = os.getenv("STRIPE_SECRET_KEY", "")  # sk_test_...
+    stripe_webhook_secret: str = os.getenv("STRIPE_WEBHOOK_SECRET", "")  # whsec_...
+    allow_live_payments: bool = os.getenv("ALLOW_LIVE_PAYMENTS", "false").lower() == "true"
+
+    # --- MCP server ---
+    mcp_allow_write: bool = os.getenv("MCP_ALLOW_WRITE", "false").lower() == "true"
+    mcp_enabled_tools: tuple[str, ...] = tuple(t.strip() for t in os.getenv("MCP_ENABLED_TOOLS", "").split(",") if t.strip())
+    # HTTP callers: "name:token:scope1+scope2;name2:token2:scope". Scopes: orders:read, history:read, refunds:request
+    mcp_tokens: str = os.getenv("MCP_TOKENS", "")
+    # stdio runs as a local, trusted process; it gets these scopes
+    mcp_stdio_scopes: tuple[str, ...] = tuple(
+        s for s in os.getenv("MCP_STDIO_SCOPES", "orders:read history:read").replace("+", " ").split() if s)
+    mcp_public_url: str = os.getenv("MCP_PUBLIC_URL", "http://127.0.0.1:8001")
+    mcp_allowed_origins: tuple[str, ...] = tuple(
+        o.strip() for o in os.getenv("MCP_ALLOWED_ORIGINS", "http://localhost:6274,http://127.0.0.1:6274").split(",") if o.strip())
+    mcp_allowed_hosts: tuple[str, ...] = tuple(
+        h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "127.0.0.1:8001,localhost:8001").split(",") if h.strip())
+    mcp_write_rate_per_min: int = int(os.getenv("MCP_WRITE_RATE_PER_MIN", "5"))
+
 
 settings = Settings()

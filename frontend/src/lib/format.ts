@@ -20,6 +20,7 @@ export function parseFlags(raw: string): string[] {
 const FLAG_LABELS: Record<string, string> = {
   above_auto_limit: 'Above auto-approval limit',
   frequent_refunds: 'Frequent recent refunds',
+  agent_request: 'Requested by an AI agent (MCP)',
 }
 export const flagLabel = (f: string) => FLAG_LABELS[f] ?? f.replace(/_/g, ' ')
 

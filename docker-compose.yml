@@ -6,6 +6,20 @@ services:
       DB_PATH: /srv/data/support.db
       CHECKPOINT_DB_PATH: /srv/data/checkpoints.db
     volumes: [ "support-data:/srv/data" ]
+  mcp:
+    build: ./backend
+    command: ["python", "-m", "app.mcp_server", "--transport", "http", "--host", "0.0.0.0", "--port", "8001"]
+    env_file: ./backend/.env
+    environment:
+      DB_PATH: /srv/data/support.db
+      CHECKPOINT_DB_PATH: /srv/data/checkpoints.db
+      MCP_PUBLIC_URL: http://localhost:8001
+      MCP_ALLOWED_HOSTS: localhost:8001,127.0.0.1:8001,mcp:8001
+    ports: [ "127.0.0.1:8001:8001" ]
+    volumes: [ "support-data:/srv/data" ]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/healthz')"]
+    depends_on: [ backend ]
   frontend:
     build: ./frontend
     ports: [ "8080:80" ]
