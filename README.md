@@ -4,6 +4,7 @@ A customer-support agent built with **LangGraph** and **FastAPI** that demonstra
 
 - **Memory**: long-term, per-customer interaction history that the agent uses to handle follow-ups.
 - **Human-in-the-loop (HITL)**: risky refunds and replacements pause the graph until a manager approves or rejects them.
+- **Enterprise SSO**: staff sign in with the company identity provider over OpenID Connect. The API accepts only valid access tokens and checks app roles, and approvals are recorded under the signed-in identity.
 
 The LLM only classifies intent and phrases replies. All business decisions (eligibility, refunds, replacements) are made by deterministic code, so the model never moves money. The app also runs **fully offline** with keyword heuristics when no LLM credentials are set.
 
@@ -76,7 +77,83 @@ START -> load_context -> classify -> route by intent
 - Approval decisions are claimed atomically, so a double-click cannot resume the graph twice (the second call returns `409`).
 - `issue_refund` and `issue_replacement` are idempotent per order.
 - Customers can only look up their own orders.
-- The manager token is compared in constant time.
+- Every route except `/health`, `/auth/config` and the signed Stripe webhook requires a valid SSO access token (see [Enterprise SSO](#enterprise-sso-oidc)).
+
+## Enterprise SSO (OIDC)
+
+Staff sign in with the client's identity provider (IdP). The app never sees a password. Any standards-compliant OIDC provider works: Microsoft Entra ID, Okta, Keycloak, Auth0, Google Workspace. For local development and tests, `backend/devidp/` is a small OIDC provider with test users.
+
+```
+ Browser (SPA, public client)             Identity provider                        API (resource server)
+ 1. "Sign in with SSO"
+    make verifier, state, nonce
+    ── /authorize?code_challenge=S256(verifier)&state&nonce ──▶
+                                          2. user signs in (password, MFA…)
+    ◀── 302 /auth/callback?code&state ──
+ 3. check state (CSRF)
+    ── POST /token  code + verifier ──▶   4. check PKCE, issue tokens
+    ◀── access_token (aud=support-api), id_token (aud=support-web, nonce)
+ 5. check id_token iss/aud/nonce
+    ── Authorization: Bearer <access_token> ─────────────────────────────────▶ 6. verify signature (JWKS),
+                                                                                  iss, aud, exp; read roles
+                                                                               7. 401 / 403 / 200
+```
+
+### Authentication vs authorization
+
+| | Question | Where | Failure |
+|---|---|---|---|
+| **Authentication** | Who are you? | The IdP proves it and signs a JWT. The API checks the signature against the IdP's JWKS and checks `iss`, `aud`, `exp`, `iat` and `sub`. | `401` with `WWW-Authenticate: Bearer` |
+| **Authorization** | What may you do? | The API maps the token's `roles` claim to permissions (`app/auth.py`). | `403` naming the missing role |
+
+| Role (assigned in the IdP) | Grants |
+|---|---|
+| `support.agent` | Customer support chat, customers, memory, request status |
+| `support.manager` | The approval queue and decisions |
+| *(none)* | Can sign in and call `/me`, nothing else. The UI explains how to get access. |
+
+The manager who decides an approval is taken from the token (`preferred_username`), not from the request body. The audit trail (`decided_by`, `approved_by = manager:<user>`) therefore can't be spoofed by typing a different name.
+
+### Design choices
+
+- **Authorization code + PKCE, no client secret.** A browser app can't keep a secret. PKCE binds the code to the browser that started the sign-in, so an intercepted code is useless. Implicit flow and password grant are not supported (both are deprecated in OAuth 2.1).
+- **`state` and `nonce`.** `state` stops login CSRF (a callback the app didn't start is rejected before the code is redeemed). `nonce` stops id_token replay.
+- **The API validates, the SPA doesn't decide.** The SPA reads the id_token only to check it was minted for its own sign-in. Who you are and what you can do comes from `GET /me`, which the API answers from the verified access token.
+- **Algorithm allowlist.** Only RS256 and ES256 are accepted. `alg: none` and HS256 key-confusion tokens are rejected before any key is used.
+- **Audience check.** The id_token (`aud=support-web`) can't be used as an access token (`aud=support-api`).
+- **Key rotation.** Keys are cached by `kid`. An unknown `kid` refetches the JWKS, at most once a minute, so random `kid`s can't be used to flood the IdP.
+- **IdP outage is `503`, not `401`.** If the keys can't be fetched, the token may be fine, so users aren't told to sign in again.
+- **Token storage.** The access token is kept in memory and `sessionStorage` (cleared when the tab closes) and expires after 1 hour. The UI returns to sign-in on expiry or on any `401`. A backend-for-frontend with an `HttpOnly` cookie is the stricter option if the threat model needs it.
+
+### Test identity provider (`python -m devidp`)
+
+| User | Password | Roles |
+|---|---|---|
+| `sam` | `devpass` | `support.agent` |
+| `dana` | `devpass` | `support.agent`, `support.manager` |
+| `riley` | `devpass` | none |
+
+It implements discovery, JWKS, `/authorize` (login page), `/token` and `/userinfo`. Codes are single-use, expire after 60 s and are bound to the client, the redirect URI and the PKCE challenge. Redirect URIs must match exactly. The signing key is generated at startup, so restarting it signs everyone out. **It is for development only**: one shared password, no MFA, no rate limiting.
+
+`python -m devidp token dana` runs the full code + PKCE flow headlessly and prints an access token, which is handy for curl.
+
+### Connecting the client's IdP
+
+Register two things in the IdP, then set the `OIDC_*` variables. No code changes are needed.
+
+1. **An API / resource** with identifier = `OIDC_AUDIENCE`, and app roles `support.agent` and `support.manager` assigned to staff or groups.
+2. **A single-page app (public client)** with redirect URI `https://<app-host>/auth/callback`, the authorization code grant and PKCE. Its client id is `OIDC_CLIENT_ID`.
+
+| IdP | `OIDC_ISSUER` | Notes |
+|---|---|---|
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Expose an API (`api://<id>`), set `OIDC_AUDIENCE` to its client id, add the API scope to `OIDC_SCOPES`. App roles arrive in `roles`. |
+| Okta | `https://<org>.okta.com/oauth2/default` | Add a `roles` claim from groups to the access token. |
+| Keycloak | `https://<host>/realms/<realm>` | `OIDC_ROLES_CLAIM=realm_access.roles`. Add an audience mapper for the API. |
+| Auth0 | `https://<tenant>.auth0.com/` (keep the trailing slash) | The SPA sends `audience`. Add roles with an Action under a claim and set `OIDC_ROLES_CLAIM`. |
+
+SAML-only IdPs can be used through a broker that speaks OIDC to the app (Keycloak, Entra, Okta and Auth0 all can).
+
+The MCP server keeps its own bearer tokens (`MCP_TOKENS`). `app/auth.py`'s `OIDCVerifier` is the piece to reuse if MCP callers should also come through the IdP.
 
 ## Error handling and step limits
 
@@ -187,7 +264,8 @@ Tests (`tests/test_mcp.py`, `tests/test_adapters.py`) need no accounts and no ne
 .
 ├── backend/                 FastAPI + LangGraph service
 │   ├── app/
-│   │   ├── main.py          Routes, CORS, manager-token auth
+│   │   ├── main.py          Routes, CORS, role checks per route
+│   │   ├── auth.py          OIDC access-token verification (JWKS, iss/aud/exp) and roles
 │   │   ├── service.py       Runs graph threads; registers and decides approvals
 │   │   ├── graph.py         LangGraph workflow (nodes, routing, interrupt)
 │   │   ├── tools.py         Deterministic business logic: policy, refunds, memory
@@ -196,6 +274,7 @@ Tests (`tests/test_mcp.py`, `tests/test_adapters.py`) need no accounts and no ne
 │   │   ├── config.py        Environment-based settings
 │   │   ├── adapters/        Ports + adapters: SQLite (default), Supabase, GitHub Issues, Stripe
 │   │   └── mcp_server/      MCP server: tools, auth/scopes/audit, stdio + HTTP entry point
+│   ├── devidp/              Dev/test OIDC identity provider (python -m devidp). Not for production
 │   ├── integrations/        Free-tier setup: Supabase schema, Stripe/GitHub seed scripts
 │   ├── mcp_client_demo.py   Example MCP client that calls every tool
 │   ├── tests/               pytest suite
@@ -206,7 +285,8 @@ Tests (`tests/test_mcp.py`, `tests/test_adapters.py`) need no accounts and no ne
 │       ├── api/             Typed fetch client and endpoint wrappers
 │       ├── features/
 │       │   ├── chat/        Customer conversation + memory panel
-│       │   └── approvals/   Manager queue, decision form, token gate
+│       │   └── approvals/   Manager queue and decision form
+│       ├── auth/            OIDC sign-in (PKCE), AuthProvider, sign-in page
 │       ├── components/      Shared UI (badges, banners, error boundary)
 │       ├── hooks/           usePolling, useSessionState
 │       └── lib/             Formatting helpers
@@ -221,7 +301,9 @@ Tests (`tests/test_mcp.py`, `tests/test_adapters.py`) need no accounts and no ne
 A single-page app with two views that map to the two actors in the use case:
 
 - **Customer support**: pick a customer, chat with the agent, and watch the **memory panel** (orders, refunds in the last 90 days, past interactions). Requests held for approval show an "Awaiting manager approval" state and update automatically once a manager decides.
-- **Manager approvals**: sign in with the manager token (kept in `sessionStorage` for the tab only), review the queue with amount, risk flags, the customer's reason and history, then approve or reject. Rejections require a note. The nav badge shows the pending count, and the queue refreshes automatically.
+- **Manager approvals**: review the queue with amount, risk flags, the customer's reason and history, then approve or reject. Rejections require a note. The decision is recorded under the signed-in manager. The nav badge shows the pending count, and the queue refreshes automatically.
+
+Everyone signs in first with **Sign in with SSO**. The views shown depend on the user's roles: agents see support, managers also see approvals, and users without a role see a "No access yet" page.
 
 Stack: React 19, TypeScript (strict), Vite, Vitest + Testing Library, oxlint. There are no UI framework dependencies. Errors, loading, empty states and keyboard/ARIA behavior are handled in each view.
 
@@ -254,7 +336,13 @@ Backend settings are environment variables, loaded from `backend/.env`. The fron
 | `DOMO_INSTANCE` | *(blank)* | The `acme` in `acme.domo.com`. Blank = offline mode |
 | `DOMO_DEVELOPER_TOKEN` | *(blank)* | Domo developer token. Blank = offline mode |
 | `DOMO_AI_MODEL` | *(blank)* | Optional model, e.g. `domo.domo_ai.domogpt-chat-small-v1:anthropic`. Blank = Domo default |
-| `MANAGER_TOKEN` | `dev-manager-token` | Secret for manager endpoints. **Change this outside local dev** |
+| `OIDC_ISSUER` | `http://localhost:9000` | The IdP. Tokens must carry exactly this `iss` |
+| `OIDC_AUDIENCE` | `support-api` | The `aud` access tokens must carry |
+| `OIDC_CLIENT_ID` | `support-web` | The SPA's public client id (sent to the browser by `/auth/config`) |
+| `OIDC_SCOPES` | `openid profile email` | Scopes the SPA requests |
+| `OIDC_JWKS_URI` | *(blank = discovery)* | Fetch keys from here instead, e.g. over an internal network |
+| `OIDC_ROLES_CLAIM` | `roles` | Claim path holding roles, e.g. `realm_access.roles` |
+| `ROLE_AGENT` / `ROLE_MANAGER` | `support.agent` / `support.manager` | Role names that grant access |
 | `AUTO_REFUND_LIMIT` | `50` | Amounts above this need approval |
 | `REFUND_WINDOW_DAYS` | `30` | Days after delivery that refunds are allowed |
 | `DB_PATH` | `data/support.db` | Business data and memory |
@@ -266,14 +354,17 @@ If `DOMO_INSTANCE` and `DOMO_DEVELOPER_TOKEN` are both set, classification and r
 ## Run
 
 ```powershell
-# Terminal 1: API (http://127.0.0.1:8000, docs at /docs)
+# Terminal 1: dev identity provider (http://localhost:9000)
+cd backend; python -m devidp
+
+# Terminal 2: API (http://127.0.0.1:8000, docs at /docs)
 cd backend; uvicorn app.main:app --reload
 
-# Terminal 2: web app (http://localhost:5173)
+# Terminal 3: web app (http://localhost:5173), sign in as dana / devpass
 cd frontend; npm run dev
 ```
 
-The database is created and seeded on first start. Or run both with Docker (`docker compose up --build`, app at http://localhost:8080; copy `backend/.env.example` to `backend/.env` first).
+The database is created and seeded on first start. Or run everything with Docker (`docker compose up --build`, app at http://localhost:8080, IdP at http://localhost:9000; copy `backend/.env.example` to `backend/.env` first).
 
 ### Seed data
 
@@ -288,30 +379,36 @@ The database is created and seeded on first start. Or run both with Docker (`doc
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/health` | none | Status and active LLM mode |
-| `POST` | `/support/requests` | none | Submit a customer message |
-| `GET` | `/support/requests/{thread_id}` | none | Check a request's status |
+| `GET` | `/auth/config` | none | Public SSO settings for the SPA (issuer, client id, scopes) |
+| `GET` | `/me` | signed in | The verified identity, roles and permissions |
+| `POST` | `/support/requests` | agent | Submit a customer message |
+| `GET` | `/support/requests/{thread_id}` | agent | Check a request's status |
 | `GET` | `/approvals?status=pending` | manager | List approvals |
-| `POST` | `/approvals/{thread_id}/decision` | manager | Approve or reject |
-| `GET` | `/customers` | none | List customers (id, name, tier) |
-| `GET` | `/customers/{customer_id}/memory` | none | Customer profile, orders, history |
+| `POST` | `/approvals/{thread_id}/decision` | manager | Approve or reject (`{"approved": true, "note": "..."}`) |
+| `GET` | `/customers` | agent | List customers (id, name, tier) |
+| `GET` | `/customers/{customer_id}/memory` | agent | Customer profile, orders, history |
 
-Manager endpoints need an `X-Manager-Token` header.
+Authenticated routes need `Authorization: Bearer <access token>`. No or invalid token: `401`. Valid token without the role: `403`.
 
 ### Example walkthrough
 
 ```bash
+# 0. Sign in (the dev IdP must be running) and keep the access token
+TOKEN=$(cd backend && python -m devidp token dana)
+curl localhost:8000/customers                       # -> 401 Sign in required
+
 # 1. A refund above the auto limit pauses for approval
-curl -X POST localhost:8000/support/requests -H "Content-Type: application/json" \
+curl -X POST localhost:8000/support/requests -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"customer_id":"C-001","message":"I want a refund for ORD-1001, the left earcup crackles"}'
 # -> {"thread_id":"req-...","status":"awaiting_approval", ...}
 
 # 2. A manager reviews the queue
-curl localhost:8000/approvals -H "X-Manager-Token: dev-manager-token"
+curl localhost:8000/approvals -H "Authorization: Bearer $TOKEN"
 
 # 3. The manager decides; the graph resumes
 curl -X POST localhost:8000/approvals/<thread_id>/decision \
-  -H "X-Manager-Token: dev-manager-token" -H "Content-Type: application/json" \
-  -d '{"approved":true,"manager":"dana","note":"verified defect"}'
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"approved":true,"note":"verified defect"}'          # recorded as decided_by=dana, from the token
 # -> {"status":"completed","outcome":"refund_issued", ...}
 ```
 
@@ -335,10 +432,11 @@ cd backend;  pytest                 # also: ruff check .
 cd frontend; npm test               # also: npm run lint, npm run typecheck, npm run build
 ```
 
-The backend tests cover order status, cross-customer access, auto-approval, policy denial, the approve and reject paths, double-decision protection, token auth, memory follow-ups, CORS and the Domo AI request format. The frontend tests cover the chat flow, the held-for-approval state, the manager sign-in gate, and approve/reject/401 handling.
+The backend tests cover order status, cross-customer access, auto-approval, policy denial, the approve and reject paths, double-decision protection, memory follow-ups, CORS and the Domo AI request format. `tests/test_auth.py` signs in through the full code + PKCE flow against an in-process dev IdP and covers: 401 on every protected route, tampered, expired, wrong-issuer, wrong-audience, `alg: none` and HS256 key-confusion tokens, IdP outage (503), role checks (403), the decider taken from the token, and the IdP's own rules (PKCE, single-use codes, exact redirect URIs, escaping). The frontend tests cover the OIDC callback (state, nonce, audience, PKCE body, StrictMode double-run), sign-in and sign-out, role-based views, the chat flow, the held-for-approval state, and approve/reject/409 handling.
 
 ## Notes and limitations
 
-- This is a learning project. Customer endpoints have no authentication, so add real customer auth before production use.
-- `MANAGER_TOKEN` is a single shared secret, not per-manager identity.
+- This is a learning project. Staff sign in with SSO. End customers don't use this app directly; a customer-facing channel would need its own customer auth.
+- `devidp` is a test IdP only. Production must point `OIDC_ISSUER` at the client's real IdP.
+- There are no refresh tokens: users sign in again when the 1-hour access token expires. Sign-out clears the app session but does not end the IdP session (RP-initiated logout is not implemented).
 - SQLite is used for simplicity; use a server database and a Postgres checkpointer for multi-instance deployments.

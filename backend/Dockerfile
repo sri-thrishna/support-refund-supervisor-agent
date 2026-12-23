@@ -4,6 +4,8 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
+# Dev identity provider (used by the `idp` compose service only)
+COPY devidp ./devidp
 RUN useradd -r -u 1001 app && mkdir -p /srv/data && chown app /srv/data
 USER app
 EXPOSE 8000

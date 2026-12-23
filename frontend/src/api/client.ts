@@ -13,8 +13,21 @@ export class ApiError extends Error {
 interface RequestOptions {
   method?: 'GET' | 'POST'
   body?: unknown
-  managerToken?: string
   signal?: AbortSignal
+}
+
+interface AuthHooks {
+  /** Current access token, or null when signed out. */
+  token: () => string | null
+  /** Called when the API rejects the token (expired / revoked): the app returns to the sign-in screen. */
+  onUnauthorized: () => void
+}
+
+let auth: AuthHooks = { token: () => null, onUnauthorized: () => {} }
+
+/** Wired up once by AuthProvider; keeps the token out of every call site. */
+export function configureAuth(hooks: AuthHooks) {
+  auth = hooks
 }
 
 async function errorMessage(res: Response): Promise<string> {
@@ -31,7 +44,8 @@ async function errorMessage(res: Response): Promise<string> {
 export async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {}
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
-  if (opts.managerToken) headers['X-Manager-Token'] = opts.managerToken
+  const token = auth.token()
+  if (token) headers.Authorization = `Bearer ${token}`
 
   let res: Response
   try {
@@ -45,6 +59,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
     if (err instanceof DOMException && err.name === 'AbortError') throw err
     throw new ApiError(0, 'Cannot reach the support service. Check your connection and try again.')
   }
+  if (res.status === 401 && token) auth.onUnauthorized()
   if (!res.ok) throw new ApiError(res.status, await errorMessage(res))
   return (await res.json()) as T
 }

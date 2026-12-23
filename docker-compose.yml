@@ -1,11 +1,24 @@
 services:
+  # Dev-only OIDC provider standing in for the client's IdP. Replace with the real one via OIDC_* settings.
+  idp:
+    build: ./backend
+    command: ["python", "-m", "devidp", "--host", "0.0.0.0", "--port", "9000"]
+    environment:
+      DEVIDP_ISSUER: http://localhost:9000          # the URL the browser uses; it is the `iss` in every token
+      DEVIDP_REDIRECT_URIS: http://localhost:8080/auth/callback
+    ports: [ "127.0.0.1:9000:9000" ]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9000/.well-known/openid-configuration')"]
   backend:
     build: ./backend
     env_file: ./backend/.env
     environment:
       DB_PATH: /srv/data/support.db
       CHECKPOINT_DB_PATH: /srv/data/checkpoints.db
+      OIDC_ISSUER: http://localhost:9000           # must equal the token's `iss`
+      OIDC_JWKS_URI: http://idp:9000/jwks          # but fetch keys over the compose network
     volumes: [ "support-data:/srv/data" ]
+    depends_on: [ idp ]
   mcp:
     build: ./backend
     command: ["python", "-m", "app.mcp_server", "--transport", "http", "--host", "0.0.0.0", "--port", "8001"]

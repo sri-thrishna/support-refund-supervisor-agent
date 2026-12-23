@@ -11,7 +11,16 @@ class Settings:
     domo_instance: str = os.getenv("DOMO_INSTANCE", "")  # the "acme" in acme.domo.com
     domo_developer_token: str = os.getenv("DOMO_DEVELOPER_TOKEN", "")
     domo_ai_model: str = os.getenv("DOMO_AI_MODEL", "")  # optional; blank = Domo's default model
-    manager_token: str = os.getenv("MANAGER_TOKEN", "dev-manager-token")
+    # --- Enterprise SSO (OIDC). The API is a resource server: it validates bearer access tokens. ---
+    oidc_issuer: str = os.getenv("OIDC_ISSUER", "http://localhost:9000").rstrip("/")
+    oidc_audience: str = os.getenv("OIDC_AUDIENCE", "support-api")  # `aud` the access token must carry
+    oidc_client_id: str = os.getenv("OIDC_CLIENT_ID", "support-web")  # the SPA's public client id
+    oidc_scopes: str = os.getenv("OIDC_SCOPES", "openid profile email")
+    oidc_jwks_uri: str = os.getenv("OIDC_JWKS_URI", "")  # blank = read from discovery
+    oidc_roles_claim: str = os.getenv("OIDC_ROLES_CLAIM", "roles")  # dotted path, e.g. realm_access.roles (Keycloak)
+    oidc_leeway_s: int = int(os.getenv("OIDC_LEEWAY_S", "30"))  # clock skew allowed on exp/nbf/iat
+    role_agent: str = os.getenv("ROLE_AGENT", "support.agent")
+    role_manager: str = os.getenv("ROLE_MANAGER", "support.manager")
     auto_refund_limit: float = float(os.getenv("AUTO_REFUND_LIMIT", "50"))
     refund_window_days: int = int(os.getenv("REFUND_WINDOW_DAYS", "30"))
     max_steps: int = int(os.getenv("MAX_STEPS", "25"))  # hard cap on graph steps per run

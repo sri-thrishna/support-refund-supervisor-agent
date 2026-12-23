@@ -1,4 +1,3 @@
-import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -9,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from . import adapters, db, llm, service
 from .adapters.stripe import verify_webhook
+from .auth import Agent, CurrentUser, Manager, require_agent, require_manager
 from .config import settings
 
 log = logging.getLogger("api")
@@ -25,7 +25,7 @@ app = FastAPI(title="Customer Support Supervisor Agent", version="1.0.0", lifesp
 
 app.add_middleware(
     CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-Manager-Token"])
+    allow_headers=["Content-Type", "Authorization"])
 
 
 class SupportRequest(BaseModel):
@@ -35,19 +35,27 @@ class SupportRequest(BaseModel):
 
 class Decision(BaseModel):
     approved: bool
-    manager: str = Field(min_length=1)
-    note: str = ""
-
-
-def require_manager(x_manager_token: str = Header(default="")):
-    if not hmac.compare_digest(x_manager_token, settings.manager_token):
-        raise HTTPException(401, "Invalid manager token")
+    note: str = Field(default="", max_length=500)
+    # Who decided is NOT taken from the body: it comes from the signed token (see `decide`).
 
 
 @app.get("/health")
 def health():
     return {"status": "ok", "llm": "domo-ai" if llm.enabled() else "offline-heuristics",
             "model": settings.domo_ai_model or "domo-default", "backends": adapters.describe()}
+
+
+@app.get("/auth/config")
+def auth_config():
+    """Public: what the SPA needs to start an OIDC sign-in. Contains no secrets (the SPA is a public client)."""
+    return {"issuer": settings.oidc_issuer, "client_id": settings.oidc_client_id,
+            "scope": settings.oidc_scopes, "audience": settings.oidc_audience}
+
+
+@app.get("/me")
+def me(user: CurrentUser):
+    """Who the token says you are, and what the app lets you do. Any signed-in user, even without roles."""
+    return user.public()
 
 
 @app.post("/webhooks/stripe", include_in_schema=False)
@@ -67,11 +75,12 @@ async def stripe_webhook(request: Request, stripe_signature: str = Header(defaul
 
 
 @app.post("/support/requests")
-def create_request(req: SupportRequest):
+def create_request(req: SupportRequest, user: Agent):
+    log.info("support request for %s by %s", req.customer_id, user.username)
     return service.submit(req.customer_id, req.message)
 
 
-@app.get("/support/requests/{thread_id}")
+@app.get("/support/requests/{thread_id}", dependencies=[Depends(require_agent)])
 def get_request(thread_id: str):
     try:
         return service.get_request(thread_id)
@@ -84,22 +93,23 @@ def list_approvals(status: str = "pending"):
     return service.pending_approvals(status)
 
 
-@app.post("/approvals/{thread_id}/decision", dependencies=[Depends(require_manager)])
-def decide(thread_id: str, d: Decision):
+@app.post("/approvals/{thread_id}/decision")
+def decide(thread_id: str, d: Decision, user: Manager):
     try:
-        return service.decide(thread_id, d.approved, d.manager, d.note)
+        # The audit trail records the identity the IdP vouched for, not a name typed into a form.
+        return service.decide(thread_id, d.approved, user.username, d.note)
     except KeyError:
         raise HTTPException(404, "Approval not found") from None
     except service.NotPending:
         raise HTTPException(409, "Approval already decided") from None
 
 
-@app.get("/customers")
+@app.get("/customers", dependencies=[Depends(require_agent)])
 def customers():
     return service.list_customers()
 
 
-@app.get("/customers/{customer_id}/memory")
+@app.get("/customers/{customer_id}/memory", dependencies=[Depends(require_agent)])
 def memory(customer_id: str):
     m = service.customer_memory(customer_id)
     if not m:

@@ -1,9 +1,10 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 import { ApiError } from '../../api/client'
 import { supportApi } from '../../api/support'
 import type { ApprovalRecord } from '../../api/types'
+import { renderSignedIn } from '../../test/renderSignedIn'
 import { ApprovalCard } from './ApprovalCard'
 
 const base: ApprovalRecord = {
@@ -12,51 +13,49 @@ const base: ApprovalRecord = {
   created_at: '2026-12-01T10:00:00+00:00', decided_at: null,
 }
 
-function setup(over: Partial<ApprovalRecord> = {}, name = 'dana') {
-  const props = { token: 't', managerName: name, onManagerName: vi.fn(), onChanged: vi.fn(), onUnauthorized: vi.fn() }
-  render(<ApprovalCard approval={{ ...base, ...over }} {...props} />)
+async function setup(over: Partial<ApprovalRecord> = {}) {
+  const props = { onChanged: vi.fn() }
+  renderSignedIn(<ApprovalCard approval={{ ...base, ...over }} {...props} />)
+  await screen.findByText('$129.99')
   return props
 }
 
 afterEach(() => vi.restoreAllMocks())
 
 describe('ApprovalCard', () => {
-  it('shows details and risk flags', () => {
-    setup()
+  it('shows details and risk flags', async () => {
+    await setup()
     expect(screen.getByText('$129.99')).toBeInTheDocument()
     expect(screen.getByText('Above auto-approval limit')).toBeInTheDocument()
   })
 
-  it('approves with the manager name', async () => {
+  it('approves as the signed-in manager without sending a name', async () => {
     const decide = vi.spyOn(supportApi, 'decide').mockResolvedValue({} as never)
-    const props = setup()
+    const props = await setup()
+    expect(screen.getByText('Dana Manager')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: /approve refund/i }))
-    expect(decide).toHaveBeenCalledWith('req-1', { approved: true, manager: 'dana', note: '' }, 't')
+    expect(decide).toHaveBeenCalledWith('req-1', { approved: true, note: '' })
     await waitFor(() => expect(props.onChanged).toHaveBeenCalled())
   })
 
   it('requires a note to reject', async () => {
-    setup()
+    await setup()
     const reject = screen.getByRole('button', { name: 'Reject' })
     expect(reject).toBeDisabled()
     await userEvent.type(screen.getByLabelText(/note/i), 'duplicate claim')
     expect(reject).toBeEnabled()
   })
 
-  it('requires a manager name', () => {
-    setup({}, '')
-    expect(screen.getByRole('button', { name: /approve refund/i })).toBeDisabled()
-  })
-
-  it('signs out on 401 and refreshes on 409', async () => {
-    vi.spyOn(supportApi, 'decide').mockRejectedValueOnce(new ApiError(401, 'Invalid manager token'))
-    const p1 = setup()
+  it('refreshes the queue when someone else decided first (409)', async () => {
+    vi.spyOn(supportApi, 'decide').mockRejectedValueOnce(new ApiError(409, 'Approval already decided'))
+    const props = await setup()
     await userEvent.click(screen.getByRole('button', { name: /approve refund/i }))
-    await waitFor(() => expect(p1.onUnauthorized).toHaveBeenCalled())
+    await waitFor(() => expect(props.onChanged).toHaveBeenCalled())
+    expect(screen.getByRole('alert')).toHaveTextContent('Approval already decided')
   })
 
-  it('renders decided requests read-only', () => {
-    setup({ status: 'approved', decided_by: 'dana', decided_at: '2026-12-02T10:00:00+00:00' })
+  it('renders decided requests read-only', async () => {
+    await setup({ status: 'approved', decided_by: 'dana', decided_at: '2026-12-02T10:00:00+00:00' })
     expect(screen.queryByRole('button', { name: /approve/i })).not.toBeInTheDocument()
     expect(screen.getByText('dana')).toBeInTheDocument()
   })

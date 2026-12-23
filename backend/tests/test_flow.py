@@ -1,4 +1,3 @@
-H = {"X-Manager-Token": "t"}
 
 
 def ask(client, cid, msg):
@@ -30,12 +29,12 @@ def test_out_of_window_denied(client):
 def test_large_refund_needs_approval_then_approved(client):
     r = ask(client, "C-001", "I want a refund for ORD-1001, left earcup crackles")
     assert r["status"] == "awaiting_approval" and r["response"] is None
-    assert any(a["thread_id"] == r["thread_id"] for a in client.get("/approvals", headers=H).json())
-    d = client.post(f"/approvals/{r['thread_id']}/decision", headers=H, json={"approved": True, "manager": "dana"}).json()
+    assert any(a["thread_id"] == r["thread_id"] for a in client.get("/approvals").json())
+    d = client.post(f"/approvals/{r['thread_id']}/decision", json={"approved": True}).json()
     assert d["status"] == "completed" and d["outcome"] == "refund_issued"
     # second decision rejected, and refund is not duplicated
-    assert client.post(f"/approvals/{r['thread_id']}/decision", headers=H,
-                       json={"approved": True, "manager": "dana"}).status_code == 409
+    assert client.post(f"/approvals/{r['thread_id']}/decision",
+                       json={"approved": True}).status_code == 409
     again = ask(client, "C-001", "Refund ORD-1001 again")
     assert again["outcome"] == "denied"
 
@@ -43,13 +42,9 @@ def test_large_refund_needs_approval_then_approved(client):
 def test_rejection_path(client):
     r = ask(client, "C-003", "Please refund ORD-1005")
     assert r["status"] == "awaiting_approval"  # frequent-refund flag
-    d = client.post(f"/approvals/{r['thread_id']}/decision", headers=H,
-                    json={"approved": False, "manager": "dana", "note": "too many recent refunds"}).json()
+    d = client.post(f"/approvals/{r['thread_id']}/decision",
+                    json={"approved": False, "note": "too many recent refunds"}).json()
     assert d["outcome"] == "rejected_by_manager" and "too many recent refunds" in d["response"]
-
-
-def test_approval_requires_token(client):
-    assert client.get("/approvals").status_code == 401
 
 
 def test_memory_and_followup(client):
@@ -91,5 +86,5 @@ def test_list_customers_and_cors(client):
     assert [c["id"] for c in client.get("/customers").json()] == ["C-001", "C-002", "C-003"]
     r = client.options("/approvals", headers={"Origin": "http://localhost:5173",
                                               "Access-Control-Request-Method": "GET",
-                                              "Access-Control-Request-Headers": "x-manager-token"})
+                                              "Access-Control-Request-Headers": "authorization"})
     assert r.headers.get("access-control-allow-origin") == "http://localhost:5173"

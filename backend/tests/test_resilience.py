@@ -4,7 +4,7 @@ import pytest
 from app import db, llm, resilience
 from app.config import settings
 from app.llm import IntentResult
-from tests.test_flow import H, ask
+from tests.test_flow import ask
 
 
 @pytest.fixture(autouse=True)
@@ -34,12 +34,12 @@ def test_failure_after_approval_then_single_refund(client):
     r = ask(client, "C-003", "Please refund ORD-1005")  # frequent-refund flag -> needs approval
     assert r["status"] == "awaiting_approval"
     resilience.set_faults({"execute": -1})
-    d = client.post(f"/approvals/{r['thread_id']}/decision", headers=H, json={"approved": True, "manager": "dana"}).json()
+    d = client.post(f"/approvals/{r['thread_id']}/decision", json={"approved": True}).json()
     assert d["status"] == "completed" and d["outcome"] == "error"
     assert db.one("SELECT 1 FROM refunds WHERE order_id='ORD-1005'") is None  # nothing half-done
     resilience.set_faults(None)
     r2 = ask(client, "C-003", "Please refund ORD-1005")
-    d2 = client.post(f"/approvals/{r2['thread_id']}/decision", headers=H, json={"approved": True, "manager": "dana"}).json()
+    d2 = client.post(f"/approvals/{r2['thread_id']}/decision", json={"approved": True}).json()
     assert d2["outcome"] == "refund_issued"
     assert db.one("SELECT COUNT(*) n FROM refunds WHERE order_id='ORD-1005'")["n"] == 1
 

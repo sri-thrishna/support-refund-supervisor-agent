@@ -67,8 +67,27 @@ export interface Health {
   model: string
 }
 
+/** The decider is taken from the signed-in user's token on the server, not sent by the client. */
 export interface DecisionInput {
   approved: boolean
-  manager: string
   note: string
+}
+
+/** Public SSO settings from GET /auth/config. */
+export interface AuthConfig {
+  issuer: string
+  client_id: string
+  scope: string
+  audience: string
+}
+
+/** GET /me: who the API believes you are, and what you may do. */
+export interface Principal {
+  sub: string
+  username: string
+  name: string
+  email: string
+  roles: string[]
+  can_handle_support: boolean
+  can_approve: boolean
 }

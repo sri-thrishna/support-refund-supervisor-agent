@@ -14,7 +14,6 @@ from app.mcp_server.http_app import build_http_app
 from app.mcp_server.security import parse_tokens
 from app.mcp_server.server import build_server
 
-H = {"X-Manager-Token": "t"}
 pytestmark = pytest.mark.anyio
 
 
@@ -102,8 +101,8 @@ async def test_request_refund_waits_for_manager_then_executes(server, client):
         assert status["refund_request"]["status"] == "pending" and status["refund"] is None
 
         # the manager approves through the existing API / Approvals UI
-        assert any(a["thread_id"] == r["request_id"] for a in client.get("/approvals", headers=H).json())
-        d = client.post(f"/approvals/{r['request_id']}/decision", headers=H, json={"approved": True, "manager": "dana"}).json()
+        assert any(a["thread_id"] == r["request_id"] for a in client.get("/approvals").json())
+        d = client.post(f"/approvals/{r['request_id']}/decision", json={"approved": True}).json()
         assert d["outcome"] == "refund_issued"
 
         status = (await c.call_tool("get_order_status", {"customer_id": "C-002", "order_id": "ORD-1004"})).structured_content

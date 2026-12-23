@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { ApiError } from '../../api/client'
 import { supportApi } from '../../api/support'
 import type { ApprovalRecord } from '../../api/types'
+import { useUser } from '../../auth/context'
 import { outcomeTone } from '../../components/tone'
 import { Badge, ErrorBanner, Spinner } from '../../components/ui'
 import { usePolling } from '../../hooks/usePolling'
@@ -10,11 +11,7 @@ import { flagLabel, formatDateTime, formatMoney, parseFlags, titleCase } from '.
 
 interface Props {
   approval: ApprovalRecord
-  token: string
-  managerName: string
-  onManagerName: (n: string) => void
   onChanged: () => void
-  onUnauthorized: () => void
 }
 
 function CustomerContext({ customerId }: { customerId: string }) {
@@ -37,7 +34,8 @@ function CustomerContext({ customerId }: { customerId: string }) {
   )
 }
 
-export function ApprovalCard({ approval: a, token, managerName, onManagerName, onChanged, onUnauthorized }: Props) {
+export function ApprovalCard({ approval: a, onChanged }: Props) {
+  const user = useUser()
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -49,10 +47,10 @@ export function ApprovalCard({ approval: a, token, managerName, onManagerName, o
     setBusy(true)
     setError(null)
     try {
-      await supportApi.decide(a.thread_id, { approved, manager: managerName.trim(), note: note.trim() }, token)
+      await supportApi.decide(a.thread_id, { approved, note: note.trim() })
       onChanged()
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) return onUnauthorized()
+      // 401 is handled globally: the app returns to the sign-in screen
       if (e instanceof ApiError && e.status === 409) onChanged() // someone else decided first
       setError(e instanceof ApiError ? e.message : 'Could not save the decision.')
     } finally {
@@ -60,7 +58,7 @@ export function ApprovalCard({ approval: a, token, managerName, onManagerName, o
     }
   }
 
-  const canApprove = managerName.trim().length > 0 && !busy
+  const canApprove = !busy
   const canReject = canApprove && note.trim().length > 0
 
   return (
@@ -85,10 +83,7 @@ export function ApprovalCard({ approval: a, token, managerName, onManagerName, o
 
       {pending ? (
         <div className="decision">
-          <label className="field">
-            <span>Your name</span>
-            <input value={managerName} onChange={(e) => onManagerName(e.target.value)} placeholder="e.g. dana" maxLength={60} />
-          </label>
+          <p className="muted">Deciding as <strong>{user.name || user.username}</strong> ({user.username}). Your identity from SSO is recorded on the decision.</p>
           <label className="field">
             <span>Note {` `}<small className="muted">(required to reject, sent to the customer reply)</small></span>
             <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} maxLength={500} />
